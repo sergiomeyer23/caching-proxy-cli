@@ -22,3 +22,17 @@
 # virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
 hs_err_pid*
 replay_pid*
+
+# Saídas de build
+target/
+build/
+
+# Arquivos de IDE
+.idea/
+.vscode/
+
+# Cache local do proxy
+.caching-proxy-cache/
+
+# Segredos
+.env
