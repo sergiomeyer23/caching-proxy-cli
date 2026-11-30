@@ -44,11 +44,13 @@ public final class Main {
     }
 
     private static void serve(ProxyConfig config) {
-        DiskCache cache = new DiskCache(config.cacheDir(), Clock.systemUTC());
+        DiskCache cache = new DiskCache(
+                config.cacheDir(), Clock.systemUTC(), config.maxCacheBytes(), config.maxEntries());
         CacheMetrics metrics = new CacheMetrics();
         ProxyServer server = new ProxyServer(config, cache, metrics, System.out);
         try {
             cache.purgeExpired();
+            cache.evict();
             server.start();
         } catch (IOException e) {
             System.err.println("Não foi possível ligar o proxy na porta " + config.port() + ": " + e.getMessage());

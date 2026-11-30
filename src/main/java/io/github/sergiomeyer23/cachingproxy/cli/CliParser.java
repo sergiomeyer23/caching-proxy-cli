@@ -15,7 +15,7 @@ public final class CliParser {
 
     public static final String HELP = """
             Uso:
-              caching-proxy --port <porta> --origin <url> [--ttl <segundos>] [--cache-dir <pasta>]
+              caching-proxy --port <porta> --origin <url> [opções]
               caching-proxy --clear-cache [--cache-dir <pasta>]
               caching-proxy --help
 
@@ -24,11 +24,16 @@ public final class CliParser {
               --origin <url>        API que receberá as requisições. Exemplo: https://dummyjson.com
               --ttl <segundos>      Por quanto tempo uma resposta vale no cache. Padrão: 300.
               --cache-dir <pasta>   Onde o cache é gravado. Padrão: .caching-proxy-cache na sua pasta de usuário.
+              --max-cache-size <MB> Espaço máximo do cache em disco. Padrão: 100.
+              --max-entries <n>     Quantidade máxima de respostas guardadas. Padrão: sem limite.
               --clear-cache         Apaga as respostas guardadas e encerra. Funciona com o proxy ligado.
               --help                Mostra esta ajuda.
             """;
 
-    private static final List<String> VALUE_FLAGS = List.of("--port", "--origin", "--ttl", "--cache-dir");
+    private static final long MAX_CACHE_MEGABYTES = 1_000_000;
+
+    private static final List<String> VALUE_FLAGS = List.of(
+            "--port", "--origin", "--ttl", "--cache-dir", "--max-cache-size", "--max-entries");
 
     private CliParser() {}
 
@@ -78,8 +83,24 @@ public final class CliParser {
                 ? Duration.ofSeconds(parseNumber("--ttl", values.get("--ttl")))
                 : ProxyConfig.DEFAULT_TTL;
 
-        return new CliCommand.Serve(
-                new ProxyConfig((int) port, parseOrigin(values.get("--origin")), ttl, cacheDir));
+        long maxCacheBytes = values.containsKey("--max-cache-size")
+                ? parseInRange("--max-cache-size", values.get("--max-cache-size"), MAX_CACHE_MEGABYTES)
+                        * ProxyConfig.MEGABYTE
+                : ProxyConfig.DEFAULT_MAX_CACHE_BYTES;
+        int maxEntries = values.containsKey("--max-entries")
+                ? (int) parseInRange("--max-entries", values.get("--max-entries"), Integer.MAX_VALUE)
+                : ProxyConfig.NO_ENTRY_LIMIT;
+
+        return new CliCommand.Serve(new ProxyConfig(
+                (int) port, parseOrigin(values.get("--origin")), ttl, cacheDir, maxCacheBytes, maxEntries));
+    }
+
+    private static long parseInRange(String flag, String value, long max) {
+        long number = parseNumber(flag, value);
+        if (number < 1 || number > max) {
+            throw new IllegalArgumentException(flag + " deve ficar entre 1 e " + max + ".");
+        }
+        return number;
     }
 
     private static long parseNumber(String flag, String value) {

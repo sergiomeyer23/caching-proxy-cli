@@ -12,11 +12,14 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,6 +30,10 @@ import java.util.regex.Pattern;
 /**
  * Cache em disco, um arquivo por resposta. Não guarda cópia em memória: assim um
  * --clear-cache rodado em outro processo vale já na requisição seguinte.
+ *
+ * <p>A data de modificação de cada arquivo marca o último uso. Quando o cache passa do
+ * limite, saem primeiro as respostas usadas há mais tempo. Os métodos que mexem nas
+ * entradas são sincronizados.
  */
 public final class DiskCache {
 
@@ -36,14 +43,24 @@ public final class DiskCache {
 
     private final Path directory;
     private final Clock clock;
+    private final long maxBytes;
+    private final int maxEntries;
 
+    /** Cache sem limite de tamanho. */
     public DiskCache(Path directory, Clock clock) {
+        this(directory, clock, Long.MAX_VALUE, 0);
+    }
+
+    /** maxEntries igual a 0 desliga o limite por quantidade. */
+    public DiskCache(Path directory, Clock clock, long maxBytes, int maxEntries) {
         this.directory = directory;
         this.clock = clock;
+        this.maxBytes = maxBytes;
+        this.maxEntries = maxEntries;
     }
 
     /** Devolve a resposta se ela existir e ainda estiver no prazo. */
-    public Optional<CachedResponse> get(String key) throws IOException {
+    public synchronized Optional<CachedResponse> get(String key) throws IOException {
         Path file = fileFor(key);
         byte[] data;
         try {
@@ -73,7 +90,9 @@ public final class DiskCache {
                 }
                 headers.put(name, values);
             }
-            return Optional.of(new CachedResponse(status, headers, readBytes(in)));
+            CachedResponse response = new CachedResponse(status, headers, readBytes(in));
+            markUsed(file);
+            return Optional.of(response);
         } catch (IOException damaged) {
             // Arquivo truncado ou de outro formato: descarta e busca de novo na origem.
             Files.deleteIfExists(file);
@@ -81,7 +100,7 @@ public final class DiskCache {
         }
     }
 
-    public void put(String key, CachedResponse response, Duration ttl) throws IOException {
+    public synchronized void put(String key, CachedResponse response, Duration ttl) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
         out.writeInt(FORMAT);
@@ -98,23 +117,80 @@ public final class DiskCache {
         }
         writeBytes(out, response.body());
 
+        if (bytes.size() > maxBytes) {
+            // Não cabe nem sozinha. Guardar só esvaziaria o resto do cache.
+            Files.deleteIfExists(fileFor(key));
+            return;
+        }
+
         // Grava em um temporário e troca de nome, para ninguém ler um arquivo pela metade.
         Files.createDirectories(directory);
         Path temp = Files.createTempFile(directory, "cpx-", ".tmp");
         try {
             Files.write(temp, bytes.toByteArray());
+            Files.setLastModifiedTime(temp, FileTime.from(clock.instant()));
             Files.move(temp, fileFor(key),
                     StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {
             Files.deleteIfExists(temp);
         }
+        evict();
     }
+
+    // shortcut: lê a pasta inteira a cada gravação; com dezenas de milhares de entradas, manter um índice.
+    /** Apaga as respostas menos usadas até o cache caber nos limites. Devolve quantas saíram. */
+    public synchronized int evict() throws IOException {
+        List<StoredFile> entries = storedEntries();
+        long totalBytes = entries.stream().mapToLong(StoredFile::size).sum();
+        int count = entries.size();
+        entries.sort(Comparator.comparing(StoredFile::lastUsed));
+
+        int removed = 0;
+        for (StoredFile entry : entries) {
+            if (totalBytes <= maxBytes && (maxEntries == 0 || count <= maxEntries)) {
+                break;
+            }
+            if (Files.deleteIfExists(entry.path())) {
+                removed++;
+            }
+            totalBytes -= entry.size();
+            count--;
+        }
+        return removed;
+    }
+
+    /** Lê a pasta na hora, então enxerga o que outro processo apagou. */
+    private List<StoredFile> storedEntries() throws IOException {
+        List<StoredFile> entries = new ArrayList<>();
+        for (Path file : ownFiles()) {
+            if (!isEntry(file)) {
+                continue;
+            }
+            try {
+                BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+                entries.add(new StoredFile(file, attributes.size(), attributes.lastModifiedTime()));
+            } catch (NoSuchFileException removedMeanwhile) {
+                // Um --clear-cache em outro processo chegou antes.
+            }
+        }
+        return entries;
+    }
+
+    private void markUsed(Path file) {
+        try {
+            Files.setLastModifiedTime(file, FileTime.from(clock.instant()));
+        } catch (IOException ignored) {
+            // A resposta já foi lida. Sem a marca, ela só fica mais perto de sair do cache.
+        }
+    }
+
+    private record StoredFile(Path path, long size, FileTime lastUsed) {}
 
     /**
      * Apaga as entradas do cache e devolve quantas respostas saíram. Só mexe em
      * arquivos com os nomes que o próprio proxy cria.
      */
-    public int clear() throws IOException {
+    public synchronized int clear() throws IOException {
         int removed = 0;
         for (Path file : ownFiles()) {
             boolean entry = isEntry(file);
@@ -126,7 +202,7 @@ public final class DiskCache {
     }
 
     /** Remove o que já venceu, inclusive respostas que ninguém voltou a pedir. */
-    public int purgeExpired() throws IOException {
+    public synchronized int purgeExpired() throws IOException {
         int removed = 0;
         for (Path file : ownFiles()) {
             if (!isEntry(file)) {

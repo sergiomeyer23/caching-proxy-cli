@@ -6,12 +6,23 @@ import java.time.Duration;
 import java.util.Objects;
 
 /** Configuração do proxy. Não muda depois de criada. */
-public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir) {
+public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir, long maxCacheBytes, int maxEntries) {
 
     public static final Duration DEFAULT_TTL = Duration.ofMinutes(5);
 
     /** Teto de um ano. Evita estouro ao somar o TTL com a hora atual. */
     public static final Duration MAX_TTL = Duration.ofDays(365);
+
+    public static final long MEGABYTE = 1024 * 1024;
+
+    public static final long DEFAULT_MAX_CACHE_BYTES = 100 * MEGABYTE;
+
+    /** Valor de maxEntries que desliga o limite por quantidade. */
+    public static final int NO_ENTRY_LIMIT = 0;
+
+    public ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir) {
+        this(port, origin, ttl, cacheDir, DEFAULT_MAX_CACHE_BYTES, NO_ENTRY_LIMIT);
+    }
 
     public ProxyConfig {
         Objects.requireNonNull(origin, "origin");
@@ -33,6 +44,12 @@ public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir) {
         if (ttl.isZero() || ttl.isNegative() || ttl.compareTo(MAX_TTL) > 0) {
             throw new IllegalArgumentException(
                     "O TTL deve ficar entre 1 e " + MAX_TTL.toSeconds() + " segundos.");
+        }
+        if (maxCacheBytes < 1) {
+            throw new IllegalArgumentException("O limite do cache precisa ser maior que zero.");
+        }
+        if (maxEntries < 0) {
+            throw new IllegalArgumentException("O limite de entradas não pode ser negativo.");
         }
     }
 
