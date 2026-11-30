@@ -1,0 +1,82 @@
+package io.github.sergiomeyer23.cachingproxy.http;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+
+/** Quais cabeçalhos passam pelo proxy e o que pode ir para o cache. */
+final class HttpRules {
+
+    // Valem só para uma conexão, ou são calculados de novo pelo cliente e pelo servidor Java.
+    private static final Set<String> CONNECTION_HEADERS = Set.of(
+            "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+            "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length", "expect");
+
+    private HttpRules() {}
+
+    /** Copia os cabeçalhos que podem seguir adiante. */
+    static Map<String, List<String>> endToEnd(Map<String, List<String>> headers) {
+        Set<String> blocked = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        blocked.addAll(CONNECTION_HEADERS);
+        // O cabeçalho Connection pode citar outros que também são só desta conexão.
+        blocked.addAll(tokens(headers, "connection"));
+
+        Map<String, List<String>> kept = new LinkedHashMap<>();
+        headers.forEach((name, values) -> {
+            if (!name.startsWith(":") && !blocked.contains(name)) {
+                kept.put(name, new ArrayList<>(values));
+            }
+        });
+        return kept;
+    }
+
+    /**
+     * Só GET usa o cache. Pedidos com credenciais ficam de fora para a resposta de uma
+     * pessoa não chegar a outra. Pedidos de um trecho (Range) vão direto à origem.
+     */
+    static boolean mayUseCache(String method, Map<String, List<String>> requestHeaders) {
+        return method.equals("GET")
+                && requestHeaders.keySet().stream().noneMatch(name ->
+                        name.equalsIgnoreCase("authorization")
+                                || name.equalsIgnoreCase("cookie")
+                                || name.equalsIgnoreCase("range"));
+    }
+
+    /**
+     * Guarda respostas 200 que não pareçam pessoais. Quem decide a validade é o --ttl:
+     * no-store e no-cache são ignorados porque muitas APIs públicas, como a dummyjson,
+     * mandam no-store em tudo e o proxy nunca responderia do cache.
+     */
+    static boolean mayStore(int status, Map<String, List<String>> responseHeaders) {
+        if (status != 200 || responseHeaders.keySet().stream().anyMatch("set-cookie"::equalsIgnoreCase)) {
+            return false;
+        }
+        boolean markedPrivate = tokens(responseHeaders, "cache-control").stream()
+                .anyMatch(directive -> directive.equals("private") || directive.startsWith("private="));
+        if (markedPrivate) {
+            return false;
+        }
+        // A chave do cache é só a URL. Origin e Accept-Encoding podem aparecer no Vary
+        // porque o proxy não repassa nenhum dos dois à origem.
+        return tokens(responseHeaders, "vary").stream()
+                .allMatch(field -> field.equals("accept-encoding") || field.equals("origin"));
+    }
+
+    private static List<String> tokens(Map<String, List<String>> headers, String wanted) {
+        List<String> result = new ArrayList<>();
+        headers.forEach((name, values) -> {
+            if (name.equalsIgnoreCase(wanted)) {
+                for (String value : values) {
+                    for (String item : value.split(",")) {
+                        result.add(item.trim().toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+        });
+        return result;
+    }
+}
