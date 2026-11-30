@@ -26,6 +26,17 @@ class CacheMetricsTest {
     }
 
     @Test
+    void revalidationCountsAsHitAndBypassDoesNot() {
+        CacheMetrics metrics = new CacheMetrics();
+        metrics.recordMiss(Duration.ofMillis(4));
+        metrics.recordHit(Duration.ofMillis(4));
+        metrics.recordRevalidated(Duration.ofMillis(4));
+        metrics.recordBypass(Duration.ofMillis(4));
+
+        assertEquals(new CacheMetrics.Snapshot(1, 1, 1, 1, 0.5, 4), metrics.snapshot());
+    }
+
+    @Test
     void countsEveryCallFromManyThreads() {
         CacheMetrics metrics = new CacheMetrics();
 

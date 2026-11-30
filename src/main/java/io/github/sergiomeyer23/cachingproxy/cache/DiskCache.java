@@ -133,6 +133,9 @@ public final class DiskCache {
             Files.setLastModifiedTime(temp, FileTime.from(clock.instant()));
             Files.move(temp, fileFor(key),
                     StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (NoSuchFileException clearedMeanwhile) {
+            // Um --clear-cache em outro processo apagou o temporário. A limpeza vale.
+            return;
         } finally {
             Files.deleteIfExists(temp);
         }

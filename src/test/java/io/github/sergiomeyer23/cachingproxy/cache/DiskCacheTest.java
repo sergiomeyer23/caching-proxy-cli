@@ -122,6 +122,95 @@ class DiskCacheTest {
     }
 
     @Test
+    void evictsLeastRecentlyUsedWhenEntryLimitIsExceeded() throws IOException {
+        DiskCache cache = new DiskCache(directory, clock, Long.MAX_VALUE, 2);
+        putLater(cache, "a");
+        putLater(cache, "b");
+        clock.advance(Duration.ofSeconds(1));
+        assertTrue(cache.get("a").isPresent()); // o HIT deixa "b" como a menos usada
+
+        putLater(cache, "c");
+
+        assertTrue(cache.get("b").isEmpty());
+        assertTrue(cache.get("a").isPresent());
+        assertTrue(cache.get("c").isPresent());
+    }
+
+    @Test
+    void evictsLeastRecentlyUsedWhenSizeLimitIsExceeded() throws IOException {
+        DiskCache probe = new DiskCache(directory, clock);
+        probe.put("a", response("um"), TTL);
+        long size = probe.usage().bytes();
+        probe.clear();
+        DiskCache cache = new DiskCache(directory, clock, 2 * size, 0);
+        putLater(cache, "a");
+        putLater(cache, "b");
+        clock.advance(Duration.ofSeconds(1));
+        cache.get("a");
+
+        putLater(cache, "c");
+
+        assertEquals(new DiskCache.Usage(2, 2 * size), cache.usage());
+        assertTrue(cache.get("b").isEmpty());
+    }
+
+    @Test
+    void entryLargerThanTheCacheDoesNotEmptyIt() throws IOException {
+        DiskCache cache = new DiskCache(directory, clock, 500, 0);
+        cache.put("a", response("um"), TTL);
+
+        cache.put("grande", response("x".repeat(1000)), TTL);
+
+        assertTrue(cache.get("a").isPresent());
+        assertTrue(cache.get("grande").isEmpty());
+    }
+
+    @Test
+    void lowerLimitAppliesToExistingEntries() throws IOException {
+        DiskCache unlimited = new DiskCache(directory, clock);
+        putLater(unlimited, "a");
+        putLater(unlimited, "b");
+        putLater(unlimited, "c");
+
+        DiskCache limited = new DiskCache(directory, clock, Long.MAX_VALUE, 1);
+
+        assertEquals(2, limited.evict());
+        assertTrue(limited.get("c").isPresent());
+    }
+
+    @Test
+    void limitHoldsWithManyThreadsAndClears() throws Exception {
+        DiskCache cache = new DiskCache(directory, Clock.systemUTC(), Long.MAX_VALUE, 5);
+        DiskCache otherProcess = new DiskCache(directory, Clock.systemUTC());
+        List<java.util.concurrent.Future<?>> tasks = new java.util.ArrayList<>();
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+            for (int i = 0; i < 200; i++) {
+                String key = "k" + (i % 20);
+                boolean clear = i % 50 == 49;
+                tasks.add(pool.submit(() -> {
+                    cache.put(key, response(key), TTL);
+                    cache.get(key);
+                    if (clear) {
+                        otherProcess.clear();
+                    }
+                    return null;
+                }));
+            }
+        }
+        for (var task : tasks) {
+            task.get(); // repassa qualquer exceção da tarefa
+        }
+        cache.evict();
+
+        assertTrue(cache.usage().entries() <= 5);
+    }
+
+    private void putLater(DiskCache cache, String key) throws IOException {
+        clock.advance(Duration.ofSeconds(1));
+        cache.put(key, response("um"), TTL);
+    }
+
+    @Test
     void clearCacheFlagWorksFromAnotherProcess() throws Exception {
         DiskCache cache = new DiskCache(directory, Clock.systemUTC());
         cache.put("a", response("um"), TTL);
