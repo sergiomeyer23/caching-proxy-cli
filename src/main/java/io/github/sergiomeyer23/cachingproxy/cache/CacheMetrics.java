@@ -7,6 +7,8 @@ public final class CacheMetrics {
 
     private long hits;
     private long misses;
+    private long revalidated;
+    private long bypasses;
     private long totalNanos;
 
     public synchronized void recordHit(Duration latency) {
@@ -19,13 +21,20 @@ public final class CacheMetrics {
         totalNanos += latency.toNanos();
     }
 
+    public synchronized void recordRevalidated(Duration latency) {
+        revalidated++;
+        totalNanos += latency.toNanos();
+    }
+
     public synchronized Snapshot snapshot() {
-        long total = hits + misses;
-        double hitRate = total == 0 ? 0 : (double) hits / total;
+        long total = hits + misses + revalidated + bypasses;
+        // Na revalidação o corpo sai do cache, então ela conta como acerto.
+        double hitRate = total == 0 ? 0 : (double) (hits + revalidated) / total;
         double averageMillis = total == 0 ? 0 : totalNanos / 1_000_000.0 / total;
-        return new Snapshot(hits, misses, hitRate, averageMillis);
+        return new Snapshot(hits, misses, revalidated, bypasses, hitRate, averageMillis);
     }
 
     /** hitRate vai de 0 a 1. */
-    public record Snapshot(long hits, long misses, double hitRate, double averageLatencyMillis) {}
+    public record Snapshot(long hits, long misses, long revalidated, long bypasses,
+            double hitRate, double averageLatencyMillis) {}
 }

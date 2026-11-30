@@ -1,10 +1,14 @@
 package io.github.sergiomeyer23.cachingproxy.http;
 
+import io.github.sergiomeyer23.cachingproxy.cache.CachedResponse;
+import io.github.sergiomeyer23.cachingproxy.config.ProxyConfig;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -46,11 +50,7 @@ final class HttpRules {
                                 || name.equalsIgnoreCase("range"));
     }
 
-    /**
-     * Guarda respostas 200 que não pareçam pessoais. Quem decide a validade é o --ttl:
-     * no-store e no-cache são ignorados porque muitas APIs públicas, como a dummyjson,
-     * mandam no-store em tudo e o proxy nunca responderia do cache.
-     */
+    /** Guarda respostas 200 que não pareçam pessoais. A validade vem de lifetime. */
     static boolean mayStore(int status, Map<String, List<String>> responseHeaders) {
         if (status != 200 || responseHeaders.keySet().stream().anyMatch("set-cookie"::equalsIgnoreCase)) {
             return false;
@@ -64,6 +64,42 @@ final class HttpRules {
         // porque o proxy não repassa nenhum dos dois à origem.
         return tokens(responseHeaders, "vary").stream()
                 .allMatch(field -> field.equals("accept-encoding") || field.equals("origin"));
+    }
+
+    /**
+     * Prazo de uma resposta que passou por mayStore. Vazio quer dizer que ela não deve
+     * ser guardada, e zero que só pode ser usada depois de revalidada.
+     *
+     * <p>Sem respectCacheControl quem decide é o --ttl: muitas APIs públicas, como a
+     * dummyjson, mandam no-store em tudo e o proxy nunca responderia do cache.
+     */
+    static Optional<Duration> lifetime(
+            CachedResponse response, Duration ttl, boolean respectCacheControl) {
+        if (!respectCacheControl) {
+            return Optional.of(ttl);
+        }
+        List<String> directives = tokens(response.headers(), "cache-control");
+        if (directives.contains("no-store")) {
+            return Optional.empty();
+        }
+        Duration result = ttl;
+        if (directives.stream().anyMatch(d -> d.equals("no-cache") || d.startsWith("no-cache="))) {
+            result = Duration.ZERO;
+        } else {
+            Optional<String> maxAge = directives.stream().filter(d -> d.startsWith("max-age=")).findFirst();
+            if (maxAge.isPresent()) {
+                // Age é o tempo que a resposta já passou em outro cache. Valor ilegível vence na hora.
+                long left = seconds(maxAge.get().substring("max-age=".length()), 0)
+                        - seconds(response.header("age").orElse("0"), 0);
+                result = Duration.ofSeconds(Math.max(0, Math.min(left, ProxyConfig.MAX_TTL.toSeconds())));
+            }
+        }
+        return result.isZero() && !response.hasValidator() ? Optional.empty() : Optional.of(result);
+    }
+
+    private static long seconds(String value, long fallback) {
+        String digits = value.trim().replace("\"", "");
+        return digits.matches("\\d{1,18}") ? Long.parseLong(digits) : fallback;
     }
 
     private static List<String> tokens(Map<String, List<String>> headers, String wanted) {

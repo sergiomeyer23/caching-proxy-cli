@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -86,15 +87,18 @@ public final class ProxyServer implements AutoCloseable {
             boolean useCache = HttpRules.mayUseCache(method, requestHeaders);
             String key = method + " " + target;
 
-            if (useCache) {
-                Optional<CachedResponse> saved = readCache(key);
-                if (saved.isPresent()) {
-                    Duration latency = Duration.ofNanos(System.nanoTime() - start);
-                    metrics.recordHit(latency);
-                    logRequest("HIT", exchange, saved.get().status(), latency);
-                    send(exchange, saved.get(), "HIT");
-                    return;
-                }
+            Optional<DiskCache.Lookup> saved = useCache ? readCache(key) : Optional.empty();
+            if (saved.isPresent() && saved.get().fresh()) {
+                CachedResponse hit = saved.get().response();
+                Duration latency = Duration.ofNanos(System.nanoTime() - start);
+                metrics.recordHit(latency);
+                logRequest("HIT", exchange, hit.status(), latency);
+                send(exchange, hit, "HIT");
+                return;
+            }
+            CachedResponse stale = saved.map(DiskCache.Lookup::response).orElse(null);
+            if (stale != null) {
+                askIfChanged(requestHeaders, stale);
             }
 
             CachedResponse fetched;
@@ -115,13 +119,20 @@ public final class ProxyServer implements AutoCloseable {
                 return;
             }
 
-            if (useCache && HttpRules.mayStore(fetched.status(), fetched.headers())) {
-                writeCache(key, fetched);
+            boolean notModified = stale != null && fetched.status() == 304;
+            CachedResponse answer = notModified ? refreshed(stale, fetched) : fetched;
+            if (useCache) {
+                updateCache(key, answer, stale != null);
             }
+            String outcome = notModified ? "REVALIDATED" : "MISS";
             Duration latency = Duration.ofNanos(System.nanoTime() - start);
-            metrics.recordMiss(latency);
-            logRequest("MISS", exchange, fetched.status(), latency);
-            send(exchange, fetched, "MISS");
+            if (notModified) {
+                metrics.recordRevalidated(latency);
+            } else {
+                metrics.recordMiss(latency);
+            }
+            logRequest(outcome, exchange, answer.status(), latency);
+            send(exchange, answer, outcome);
         } catch (IOException clientGone) {
             log.println("O cliente fechou a conexão antes do fim da resposta.");
         } catch (RuntimeException e) {
@@ -175,19 +186,56 @@ public final class ProxyServer implements AutoCloseable {
         return new CachedResponse(response.statusCode(), responseHeaders, response.body());
     }
 
+    /** Troca as condições do cliente pelas da resposta guardada: o 304 precisa se referir a ela. */
+    private static void askIfChanged(Map<String, List<String>> headers, CachedResponse stale) {
+        headers.keySet().removeIf(name ->
+                name.equalsIgnoreCase("if-none-match") || name.equalsIgnoreCase("if-modified-since"));
+        stale.header("etag").ifPresent(tag -> headers.put("If-None-Match", List.of(tag)));
+        stale.header("last-modified").ifPresent(date -> headers.put("If-Modified-Since", List.of(date)));
+    }
+
+    /** O corpo guardado, com os cabeçalhos atualizados pelos que vieram no 304. */
+    private static CachedResponse refreshed(CachedResponse stale, CachedResponse notModified) {
+        Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        headers.putAll(stale.headers());
+        headers.remove("age");
+        headers.putAll(notModified.headers());
+        return new CachedResponse(stale.status(), headers, stale.body());
+    }
+
+    private void updateCache(String key, CachedResponse response, boolean hadEntry) {
+        Optional<Duration> lifetime = HttpRules.mayStore(response.status(), response.headers())
+                ? HttpRules.lifetime(response, config.ttl(), config.respectCacheControl())
+                : Optional.empty();
+        if (lifetime.isPresent()) {
+            writeCache(key, response, lifetime.get());
+        } else if (hadEntry && response.status() < 500) {
+            // Um erro 5xx pode ser passageiro, então a entrada fica para a próxima tentativa.
+            removeFromCache(key);
+        }
+    }
+
     // Uma falha no disco não derruba a requisição: o proxy segue como se não tivesse cache.
-    private Optional<CachedResponse> readCache(String key) {
+    private Optional<DiskCache.Lookup> readCache(String key) {
         try {
-            return cache.get(key);
+            return cache.lookup(key);
         } catch (IOException e) {
             log.println("Não foi possível ler o cache: " + e.getClass().getSimpleName());
             return Optional.empty();
         }
     }
 
-    private void writeCache(String key, CachedResponse response) {
+    private void removeFromCache(String key) {
         try {
-            cache.put(key, response, config.ttl());
+            cache.remove(key);
+        } catch (IOException e) {
+            log.println("Não foi possível apagar do cache: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void writeCache(String key, CachedResponse response, Duration ttl) {
+        try {
+            cache.put(key, response, ttl);
         } catch (IOException e) {
             log.println("Não foi possível gravar no cache: " + e.getClass().getSimpleName());
         }
@@ -196,9 +244,9 @@ public final class ProxyServer implements AutoCloseable {
     private void logRequest(String outcome, HttpExchange exchange, int status, Duration latency) {
         CacheMetrics.Snapshot totals = metrics.snapshot();
         // A query fica fora do log porque pode carregar chaves de API.
-        log.printf(Locale.ROOT, "%-4s %d %s %s (%d ms) | HIT %d, MISS %d%n",
+        log.printf(Locale.ROOT, "%-4s %d %s %s (%d ms) | HIT %d, MISS %d, REVALIDATED %d%n",
                 outcome, status, exchange.getRequestMethod(), exchange.getRequestURI().getRawPath(),
-                latency.toMillis(), totals.hits(), totals.misses());
+                latency.toMillis(), totals.hits(), totals.misses(), totals.revalidated());
     }
 
     private static void send(HttpExchange exchange, CachedResponse response, String outcome)

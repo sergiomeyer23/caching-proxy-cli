@@ -6,7 +6,8 @@ import java.time.Duration;
 import java.util.Objects;
 
 /** Configuração do proxy. Não muda depois de criada. */
-public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir, long maxCacheBytes, int maxEntries) {
+public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir, long maxCacheBytes, int maxEntries,
+        boolean respectCacheControl) {
 
     public static final Duration DEFAULT_TTL = Duration.ofMinutes(5);
 
@@ -21,7 +22,7 @@ public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir, lon
     public static final int NO_ENTRY_LIMIT = 0;
 
     public ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir) {
-        this(port, origin, ttl, cacheDir, DEFAULT_MAX_CACHE_BYTES, NO_ENTRY_LIMIT);
+        this(port, origin, ttl, cacheDir, DEFAULT_MAX_CACHE_BYTES, NO_ENTRY_LIMIT, false);
     }
 
     public ProxyConfig {

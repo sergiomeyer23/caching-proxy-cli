@@ -61,6 +61,14 @@ public final class DiskCache {
 
     /** Devolve a resposta se ela existir e ainda estiver no prazo. */
     public synchronized Optional<CachedResponse> get(String key) throws IOException {
+        return lookup(key).filter(Lookup::fresh).map(Lookup::response);
+    }
+
+    /**
+     * Como o get, mas também devolve a resposta vencida que tem ETag ou Last-Modified,
+     * para ela ser revalidada. A vencida sem esses cabeçalhos é apagada.
+     */
+    public synchronized Optional<Lookup> lookup(String key) throws IOException {
         Path file = fileFor(key);
         byte[] data;
         try {
@@ -70,29 +78,18 @@ public final class DiskCache {
         }
         try {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(data));
-            long expiresAt = readExpiry(in);
-            if (clock.millis() >= expiresAt) {
-                Files.deleteIfExists(file);
-                return Optional.empty();
-            }
+            boolean fresh = clock.millis() < readExpiry(in);
             if (!readString(in).equals(key)) {
                 return Optional.empty();
             }
-            int status = in.readInt();
-            Map<String, List<String>> headers = new LinkedHashMap<>();
-            int names = readSize(in);
-            for (int i = 0; i < names; i++) {
-                String name = readString(in);
-                int count = readSize(in);
-                List<String> values = new ArrayList<>();
-                for (int j = 0; j < count; j++) {
-                    values.add(readString(in));
-                }
-                headers.put(name, values);
+            CachedResponse response = readResponse(in);
+            if (fresh) {
+                markUsed(file);
+            } else if (!response.hasValidator()) {
+                Files.deleteIfExists(file);
+                return Optional.empty();
             }
-            CachedResponse response = new CachedResponse(status, headers, readBytes(in));
-            markUsed(file);
-            return Optional.of(response);
+            return Optional.of(new Lookup(response, fresh));
         } catch (IOException damaged) {
             // Arquivo truncado ou de outro formato: descarta e busca de novo na origem.
             Files.deleteIfExists(file);
@@ -100,6 +97,11 @@ public final class DiskCache {
         }
     }
 
+    public synchronized void remove(String key) throws IOException {
+        Files.deleteIfExists(fileFor(key));
+    }
+
+    /** Um ttl zero grava a resposta já vencida, que só serve depois de revalidada. */
     public synchronized void put(String key, CachedResponse response, Duration ttl) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
@@ -184,6 +186,9 @@ public final class DiskCache {
         }
     }
 
+    /** fresh indica se a resposta ainda está no prazo. */
+    public record Lookup(CachedResponse response, boolean fresh) {}
+
     private record StoredFile(Path path, long size, FileTime lastUsed) {}
 
     /**
@@ -201,7 +206,7 @@ public final class DiskCache {
         return removed;
     }
 
-    /** Remove o que já venceu, inclusive respostas que ninguém voltou a pedir. */
+    /** Remove o que venceu e não pode ser revalidado, mesmo que ninguém volte a pedir. */
     public synchronized int purgeExpired() throws IOException {
         int removed = 0;
         for (Path file : ownFiles()) {
@@ -209,8 +214,13 @@ public final class DiskCache {
                 continue;
             }
             boolean expired;
-            try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
+            try {
+                DataInputStream in = new DataInputStream(new ByteArrayInputStream(Files.readAllBytes(file)));
                 expired = clock.millis() >= readExpiry(in);
+                if (expired) {
+                    readString(in);
+                    expired = !readResponse(in).hasValidator();
+                }
             } catch (NoSuchFileException e) {
                 continue;
             } catch (IOException damaged) {
@@ -258,6 +268,22 @@ public final class DiskCache {
             throw new IOException("Formato de cache desconhecido.");
         }
         return in.readLong();
+    }
+
+    private static CachedResponse readResponse(DataInputStream in) throws IOException {
+        int status = in.readInt();
+        Map<String, List<String>> headers = new LinkedHashMap<>();
+        int names = readSize(in);
+        for (int i = 0; i < names; i++) {
+            String name = readString(in);
+            int count = readSize(in);
+            List<String> values = new ArrayList<>();
+            for (int j = 0; j < count; j++) {
+                values.add(readString(in));
+            }
+            headers.put(name, values);
+        }
+        return new CachedResponse(status, headers, readBytes(in));
     }
 
     private static void writeString(DataOutputStream out, String value) throws IOException {

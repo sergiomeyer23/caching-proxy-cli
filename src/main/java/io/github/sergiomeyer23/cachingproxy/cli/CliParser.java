@@ -26,6 +26,8 @@ public final class CliParser {
               --cache-dir <pasta>   Onde o cache é gravado. Padrão: .caching-proxy-cache na sua pasta de usuário.
               --max-cache-size <MB> Espaço máximo do cache em disco. Padrão: 100.
               --max-entries <n>     Quantidade máxima de respostas guardadas. Padrão: sem limite.
+              --respect-cache-control
+                                    Obedece no-store, no-cache e max-age da origem. Desligado por padrão.
               --clear-cache         Apaga as respostas guardadas e encerra. Funciona com o proxy ligado.
               --help                Mostra esta ajuda.
             """;
@@ -40,6 +42,7 @@ public final class CliParser {
     public static CliCommand parse(String... args) {
         Map<String, String> values = new HashMap<>();
         boolean clearCache = false;
+        boolean respectCacheControl = false;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -48,6 +51,8 @@ public final class CliParser {
             }
             if (arg.equals("--clear-cache")) {
                 clearCache = true;
+            } else if (arg.equals("--respect-cache-control")) {
+                respectCacheControl = true;
             } else if (VALUE_FLAGS.contains(arg)) {
                 if (i + 1 >= args.length || args[i + 1].startsWith("--") || args[i + 1].isBlank()) {
                     throw new IllegalArgumentException("Falta o valor de " + arg + ".");
@@ -65,7 +70,7 @@ public final class CliParser {
                 : ProxyConfig.defaultCacheDir();
 
         if (clearCache) {
-            if (values.keySet().stream().anyMatch(flag -> !flag.equals("--cache-dir"))) {
+            if (respectCacheControl || values.keySet().stream().anyMatch(flag -> !flag.equals("--cache-dir"))) {
                 throw new IllegalArgumentException("--clear-cache só aceita --cache-dir junto.");
             }
             return new CliCommand.ClearCache(cacheDir);
@@ -92,7 +97,8 @@ public final class CliParser {
                 : ProxyConfig.NO_ENTRY_LIMIT;
 
         return new CliCommand.Serve(new ProxyConfig(
-                (int) port, parseOrigin(values.get("--origin")), ttl, cacheDir, maxCacheBytes, maxEntries));
+                (int) port, parseOrigin(values.get("--origin")), ttl, cacheDir, maxCacheBytes, maxEntries,
+                respectCacheControl));
     }
 
     private static long parseInRange(String flag, String value, long max) {

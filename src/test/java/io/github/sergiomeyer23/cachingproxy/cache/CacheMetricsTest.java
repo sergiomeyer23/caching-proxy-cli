@@ -11,7 +11,7 @@ class CacheMetricsTest {
 
     @Test
     void startsAtZero() {
-        assertEquals(new CacheMetrics.Snapshot(0, 0, 0, 0), new CacheMetrics().snapshot());
+        assertEquals(new CacheMetrics.Snapshot(0, 0, 0, 0, 0, 0), new CacheMetrics().snapshot());
     }
 
     @Test
@@ -22,7 +22,7 @@ class CacheMetricsTest {
         metrics.recordHit(Duration.ofMillis(4));
         metrics.recordHit(Duration.ofMillis(4));
 
-        assertEquals(new CacheMetrics.Snapshot(3, 1, 0.75, 10), metrics.snapshot());
+        assertEquals(new CacheMetrics.Snapshot(3, 1, 0, 0, 0.75, 10), metrics.snapshot());
     }
 
     @Test
@@ -43,6 +43,6 @@ class CacheMetricsTest {
             }
         }
 
-        assertEquals(new CacheMetrics.Snapshot(15_000, 5_000, 0.75, 1), metrics.snapshot());
+        assertEquals(new CacheMetrics.Snapshot(15_000, 5_000, 0, 0, 0.75, 1), metrics.snapshot());
     }
 }
