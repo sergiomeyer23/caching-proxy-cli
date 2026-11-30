@@ -7,6 +7,8 @@ import io.github.sergiomeyer23.cachingproxy.cache.CachedResponse;
 import io.github.sergiomeyer23.cachingproxy.cache.DiskCache;
 import io.github.sergiomeyer23.cachingproxy.config.ProxyConfig;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -71,73 +73,97 @@ public final class ProxyServer implements AutoCloseable {
         client.shutdownNow();
     }
 
-    private void handle(HttpExchange exchange) {
-        long start = System.nanoTime();
-        try (exchange) {
-            String method = exchange.getRequestMethod();
-            URI target;
-            try {
-                target = targetFor(exchange.getRequestURI());
-            } catch (IllegalArgumentException e) {
-                sendError(exchange, 400, "Caminho inválido.");
-                return;
-            }
-
-            Map<String, List<String>> requestHeaders = HttpRules.endToEnd(exchange.getRequestHeaders());
-            boolean useCache = HttpRules.mayUseCache(method, requestHeaders);
-            String key = method + " " + target;
-
-            Optional<DiskCache.Lookup> saved = useCache ? readCache(key) : Optional.empty();
-            if (saved.isPresent() && saved.get().fresh()) {
-                CachedResponse hit = saved.get().response();
-                Duration latency = Duration.ofNanos(System.nanoTime() - start);
-                metrics.recordHit(latency);
-                logRequest("HIT", exchange, hit.status(), latency);
-                send(exchange, hit, "HIT");
-                return;
-            }
-            CachedResponse stale = saved.map(DiskCache.Lookup::response).orElse(null);
-            if (stale != null) {
-                askIfChanged(requestHeaders, stale);
-            }
-
-            CachedResponse fetched;
-            try {
-                fetched = fetch(method, target, requestHeaders, exchange.getRequestBody().readAllBytes());
-            } catch (HttpTimeoutException e) {
-                sendError(exchange, 504, "A origem demorou demais para responder.");
-                return;
-            } catch (IOException e) {
-                log.println("Falha ao falar com a origem: " + e.getClass().getSimpleName());
-                sendError(exchange, 502, "Não foi possível obter a resposta da origem.");
-                return;
-            } catch (IllegalArgumentException e) {
-                sendError(exchange, 400, "O proxy não aceita este método ou cabeçalho.");
-                return;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-
-            boolean notModified = stale != null && fetched.status() == 304;
-            CachedResponse answer = notModified ? refreshed(stale, fetched) : fetched;
-            if (useCache) {
-                updateCache(key, answer, stale != null);
-            }
-            String outcome = notModified ? "REVALIDATED" : "MISS";
-            Duration latency = Duration.ofNanos(System.nanoTime() - start);
-            if (notModified) {
-                metrics.recordRevalidated(latency);
-            } else {
-                metrics.recordMiss(latency);
-            }
-            logRequest(outcome, exchange, answer.status(), latency);
-            send(exchange, answer, outcome);
-        } catch (IOException clientGone) {
-            log.println("O cliente fechou a conexão antes do fim da resposta.");
+    // Sem try-with-resources de propósito: fechar a troca depois de uma falha no meio do corpo
+    // entregaria ao cliente uma resposta cortada com cara de completa. Quando a exceção sai
+    // daqui, o HttpServer derruba a conexão e o cliente percebe o erro.
+    private void handle(HttpExchange exchange) throws IOException {
+        try {
+            respond(exchange);
+            exchange.close();
+        } catch (IOException interrupted) {
+            log.println("A conexão caiu antes do fim da resposta.");
+            throw interrupted;
         } catch (RuntimeException e) {
             log.println("Erro interno: " + e);
+            throw e;
         }
+    }
+
+    private void respond(HttpExchange exchange) throws IOException {
+        long start = System.nanoTime();
+        String method = exchange.getRequestMethod();
+        URI target;
+        try {
+            target = targetFor(exchange.getRequestURI());
+        } catch (IllegalArgumentException e) {
+            sendError(exchange, 400, "Caminho inválido.");
+            return;
+        }
+
+        Map<String, List<String>> requestHeaders = HttpRules.endToEnd(exchange.getRequestHeaders());
+        boolean useCache = HttpRules.mayUseCache(method, requestHeaders, config.sensitiveHeaders());
+        String key = method + " " + target;
+
+        Optional<DiskCache.Lookup> saved = useCache ? readCache(key) : Optional.empty();
+        if (saved.isPresent() && saved.get().fresh()) {
+            CachedResponse hit = saved.get().response();
+            Duration latency = Duration.ofNanos(System.nanoTime() - start);
+            metrics.recordHit(latency);
+            logRequest("HIT", exchange, hit.status(), latency);
+            send(exchange, hit, "HIT");
+            return;
+        }
+        CachedResponse stale = saved.map(DiskCache.Lookup::response).orElse(null);
+        if (stale != null) {
+            askIfChanged(requestHeaders, stale);
+        }
+
+        OriginResponse reply;
+        try {
+            reply = fetch(method, target, requestHeaders, exchange.getRequestBody().readAllBytes());
+        } catch (HttpTimeoutException e) {
+            sendError(exchange, 504, "A origem demorou demais para responder.");
+            return;
+        } catch (IOException e) {
+            log.println("Falha ao falar com a origem: " + e.getClass().getSimpleName());
+            sendError(exchange, 502, "Não foi possível obter a resposta da origem.");
+            return;
+        } catch (IllegalArgumentException e) {
+            sendError(exchange, 400, "O proxy não aceita este método ou cabeçalho.");
+            return;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+
+        CachedResponse fetched = reply.response();
+        if (reply.rest() != null) {
+            try (InputStream rest = reply.rest()) {
+                if (stale != null && fetched.status() < 500) {
+                    removeFromCache(key);
+                }
+                Duration latency = Duration.ofNanos(System.nanoTime() - start);
+                metrics.recordBypass(latency);
+                logRequest("BYPASS", exchange, fetched.status(), latency);
+                stream(exchange, fetched, rest, reply.length());
+            }
+            return;
+        }
+
+        boolean notModified = stale != null && fetched.status() == 304;
+        CachedResponse answer = notModified ? refreshed(stale, fetched) : fetched;
+        if (useCache) {
+            updateCache(key, answer, stale != null);
+        }
+        String outcome = notModified ? "REVALIDATED" : "MISS";
+        Duration latency = Duration.ofNanos(System.nanoTime() - start);
+        if (notModified) {
+            metrics.recordRevalidated(latency);
+        } else {
+            metrics.recordMiss(latency);
+        }
+        logRequest(outcome, exchange, answer.status(), latency);
+        send(exchange, answer, outcome);
     }
 
     /** Junta a origem com o caminho pedido. O host sempre é o da origem. */
@@ -158,8 +184,14 @@ public final class ProxyServer implements AutoCloseable {
         return URI.create(base + path);
     }
 
-    // shortcut: o corpo inteiro fica na memória; para arquivos grandes, trocar por streaming.
-    private CachedResponse fetch(String method, URI target, Map<String, List<String>> headers, byte[] body)
+    /**
+     * Resposta da origem. Com rest nulo, o corpo está inteiro em response. Com rest, ele
+     * passou do limite: response tem só o começo já lido e length é o total, ou -1.
+     */
+    private record OriginResponse(CachedResponse response, InputStream rest, long length) {}
+
+    // shortcut: o corpo do pedido do cliente ainda é lido inteiro; para uploads grandes, enviar em stream.
+    private OriginResponse fetch(String method, URI target, Map<String, List<String>> headers, byte[] body)
             throws IOException, InterruptedException {
         HttpRequest.Builder request = HttpRequest.newBuilder(target)
                 .timeout(REQUEST_TIMEOUT)
@@ -175,7 +207,8 @@ public final class ProxyServer implements AutoCloseable {
                 values.forEach(value -> request.header(name, value));
             }
         });
-        HttpResponse<byte[]> response = client.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<InputStream> response =
+                client.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
         Map<String, List<String>> responseHeaders = HttpRules.endToEnd(response.headers().map());
         responseHeaders.keySet().removeIf("x-cache"::equalsIgnoreCase);
         if (method.equals("HEAD")) {
@@ -183,7 +216,48 @@ public final class ProxyServer implements AutoCloseable {
             response.headers().firstValue("content-length")
                     .ifPresent(length -> responseHeaders.put("content-length", List.of(length)));
         }
-        return new CachedResponse(response.statusCode(), responseHeaders, response.body());
+        int status = response.statusCode();
+        InputStream stream = response.body();
+        long length = response.headers().firstValueAsLong("content-length").orElse(-1);
+        boolean hasBody = !method.equals("HEAD") && status != 204 && status != 304;
+        boolean handedOver = false;
+        try {
+            byte[] start = new byte[0];
+            boolean tooBig = hasBody && length > config.maxBodyBytes();
+            if (hasBody && !tooBig) {
+                // Um byte além do limite basta para saber que a resposta não cabe.
+                start = stream.readNBytes((int) config.maxBodyBytes() + 1);
+                tooBig = start.length > config.maxBodyBytes();
+            }
+            handedOver = tooBig;
+            return new OriginResponse(new CachedResponse(status, responseHeaders, start),
+                    tooBig ? stream : null, length);
+        } finally {
+            if (!handedOver) {
+                stream.close();
+            }
+        }
+    }
+
+    /** Repassa uma resposta grande aos poucos, sem guardá-la na memória. */
+    private static void stream(HttpExchange exchange, CachedResponse beginning, InputStream rest, long length)
+            throws IOException {
+        copyHeaders(exchange, beginning, "BYPASS");
+        // Para o HttpServer, 0 é "tamanho desconhecido".
+        exchange.sendResponseHeaders(beginning.status(), Math.max(length, 0));
+        OutputStream out = exchange.getResponseBody();
+        out.write(beginning.body());
+        byte[] buffer = new byte[16 * 1024];
+        for (int read = rest.read(buffer); read != -1; read = rest.read(buffer)) {
+            out.write(buffer, 0, read);
+            out.flush();
+        }
+    }
+
+    private static void copyHeaders(HttpExchange exchange, CachedResponse response, String outcome) {
+        response.headers().forEach((name, values) ->
+                values.forEach(value -> exchange.getResponseHeaders().add(name, value)));
+        exchange.getResponseHeaders().set("X-Cache", outcome);
     }
 
     /** Troca as condições do cliente pelas da resposta guardada: o 304 precisa se referir a ela. */
@@ -244,16 +318,14 @@ public final class ProxyServer implements AutoCloseable {
     private void logRequest(String outcome, HttpExchange exchange, int status, Duration latency) {
         CacheMetrics.Snapshot totals = metrics.snapshot();
         // A query fica fora do log porque pode carregar chaves de API.
-        log.printf(Locale.ROOT, "%-4s %d %s %s (%d ms) | HIT %d, MISS %d, REVALIDATED %d%n",
+        log.printf(Locale.ROOT, "%-4s %d %s %s (%d ms) | HIT %d, MISS %d, REVALIDATED %d, BYPASS %d%n",
                 outcome, status, exchange.getRequestMethod(), exchange.getRequestURI().getRawPath(),
-                latency.toMillis(), totals.hits(), totals.misses(), totals.revalidated());
+                latency.toMillis(), totals.hits(), totals.misses(), totals.revalidated(), totals.bypasses());
     }
 
     private static void send(HttpExchange exchange, CachedResponse response, String outcome)
             throws IOException {
-        response.headers().forEach((name, values) ->
-                values.forEach(value -> exchange.getResponseHeaders().add(name, value)));
-        exchange.getResponseHeaders().set("X-Cache", outcome);
+        copyHeaders(exchange, response, outcome);
 
         int status = response.status();
         boolean withoutBody = exchange.getRequestMethod().equals("HEAD")

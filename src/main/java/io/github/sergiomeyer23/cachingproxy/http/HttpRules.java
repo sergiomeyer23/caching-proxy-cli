@@ -20,6 +20,9 @@ final class HttpRules {
             "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
             "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length", "expect");
 
+    // Identificam quem pede (ou, no caso do Range, mudam o que volta).
+    private static final Set<String> NEVER_CACHED = Set.of("authorization", "cookie", "range", "x-api-key");
+
     private HttpRules() {}
 
     /** Copia os cabeçalhos que podem seguir adiante. */
@@ -41,13 +44,14 @@ final class HttpRules {
     /**
      * Só GET usa o cache. Pedidos com credenciais ficam de fora para a resposta de uma
      * pessoa não chegar a outra. Pedidos de um trecho (Range) vão direto à origem.
+     * Os nomes em extraSensitive precisam estar em minúsculas.
      */
-    static boolean mayUseCache(String method, Map<String, List<String>> requestHeaders) {
+    static boolean mayUseCache(
+            String method, Map<String, List<String>> requestHeaders, Set<String> extraSensitive) {
         return method.equals("GET")
-                && requestHeaders.keySet().stream().noneMatch(name ->
-                        name.equalsIgnoreCase("authorization")
-                                || name.equalsIgnoreCase("cookie")
-                                || name.equalsIgnoreCase("range"));
+                && requestHeaders.keySet().stream()
+                        .map(name -> name.toLowerCase(Locale.ROOT))
+                        .noneMatch(name -> NEVER_CACHED.contains(name) || extraSensitive.contains(name));
     }
 
     /** Guarda respostas 200 que não pareçam pessoais. A validade vem de lifetime. */

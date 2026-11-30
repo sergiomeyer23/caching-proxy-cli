@@ -3,11 +3,14 @@ package io.github.sergiomeyer23.cachingproxy.config;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /** Configuração do proxy. Não muda depois de criada. */
 public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir, long maxCacheBytes, int maxEntries,
-        boolean respectCacheControl) {
+        boolean respectCacheControl, long maxBodyBytes, Set<String> sensitiveHeaders) {
 
     public static final Duration DEFAULT_TTL = Duration.ofMinutes(5);
 
@@ -18,11 +21,17 @@ public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir, lon
 
     public static final long DEFAULT_MAX_CACHE_BYTES = 100 * MEGABYTE;
 
+    public static final long DEFAULT_MAX_BODY_BYTES = 10 * MEGABYTE;
+
+    /** O corpo guardável é lido para um único array, que tem tamanho limitado no Java. */
+    public static final long MAX_BODY_LIMIT_BYTES = 1024 * MEGABYTE;
+
     /** Valor de maxEntries que desliga o limite por quantidade. */
     public static final int NO_ENTRY_LIMIT = 0;
 
     public ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir) {
-        this(port, origin, ttl, cacheDir, DEFAULT_MAX_CACHE_BYTES, NO_ENTRY_LIMIT, false);
+        this(port, origin, ttl, cacheDir, DEFAULT_MAX_CACHE_BYTES, NO_ENTRY_LIMIT, false,
+                DEFAULT_MAX_BODY_BYTES, Set.of());
     }
 
     public ProxyConfig {
@@ -49,6 +58,13 @@ public record ProxyConfig(int port, URI origin, Duration ttl, Path cacheDir, lon
         if (maxCacheBytes < 1) {
             throw new IllegalArgumentException("O limite do cache precisa ser maior que zero.");
         }
+        if (maxBodyBytes < 1 || maxBodyBytes > MAX_BODY_LIMIT_BYTES) {
+            throw new IllegalArgumentException("O limite do corpo deve ficar entre 1 byte e 1024 MB.");
+        }
+        // Nomes de cabeçalho não diferenciam maiúsculas.
+        sensitiveHeaders = sensitiveHeaders.stream()
+                .map(name -> name.toLowerCase(Locale.ROOT))
+                .collect(Collectors.toUnmodifiableSet());
         if (maxEntries < 0) {
             throw new IllegalArgumentException("O limite de entradas não pode ser negativo.");
         }

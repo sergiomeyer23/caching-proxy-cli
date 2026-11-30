@@ -61,8 +61,8 @@ public final class Main {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             CacheMetrics.Snapshot totals = metrics.snapshot();
             System.out.printf(Locale.ROOT,
-                    "%nHIT %d, MISS %d, REVALIDATED %d, taxa de acerto %.1f%%, latência média %.1f ms%n",
-                    totals.hits(), totals.misses(), totals.revalidated(), totals.hitRate() * 100,
+                    "%nHIT %d, MISS %d, REVALIDATED %d, BYPASS %d, taxa de acerto %.1f%%, latência média %.1f ms%n",
+                    totals.hits(), totals.misses(), totals.revalidated(), totals.bypasses(), totals.hitRate() * 100,
                     totals.averageLatencyMillis());
             server.close();
         }));

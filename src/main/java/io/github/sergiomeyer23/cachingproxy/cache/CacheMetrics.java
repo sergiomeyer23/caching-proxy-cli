@@ -26,6 +26,11 @@ public final class CacheMetrics {
         totalNanos += latency.toNanos();
     }
 
+    public synchronized void recordBypass(Duration latency) {
+        bypasses++;
+        totalNanos += latency.toNanos();
+    }
+
     public synchronized Snapshot snapshot() {
         long total = hits + misses + revalidated + bypasses;
         // Na revalidação o corpo sai do cache, então ela conta como acerto.
