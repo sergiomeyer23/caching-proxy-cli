@@ -139,6 +139,12 @@ public final class DiskCache {
         evict();
     }
 
+    /** Quantas respostas há no disco agora e quanto elas ocupam, vencidas inclusive. */
+    public synchronized Usage usage() throws IOException {
+        List<StoredFile> entries = storedEntries();
+        return new Usage(entries.size(), entries.stream().mapToLong(StoredFile::size).sum());
+    }
+
     // shortcut: lê a pasta inteira a cada gravação; com dezenas de milhares de entradas, manter um índice.
     /** Apaga as respostas menos usadas até o cache caber nos limites. Devolve quantas saíram. */
     public synchronized int evict() throws IOException {
@@ -188,6 +194,8 @@ public final class DiskCache {
 
     /** fresh indica se a resposta ainda está no prazo. */
     public record Lookup(CachedResponse response, boolean fresh) {}
+
+    public record Usage(int entries, long bytes) {}
 
     private record StoredFile(Path path, long size, FileTime lastUsed) {}
 

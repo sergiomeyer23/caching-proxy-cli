@@ -6,7 +6,11 @@ import io.github.sergiomeyer23.cachingproxy.cli.CliCommand;
 import io.github.sergiomeyer23.cachingproxy.cli.CliParser;
 import io.github.sergiomeyer23.cachingproxy.config.ProxyConfig;
 import io.github.sergiomeyer23.cachingproxy.http.ProxyServer;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.Locale;
@@ -16,6 +20,10 @@ public final class Main {
     private Main() {}
 
     public static void main(String[] args) {
+        // Sem isto o Java usa a codificação do console, que no Windows costuma não ser UTF-8.
+        System.setOut(utf8(FileDescriptor.out));
+        System.setErr(utf8(FileDescriptor.err));
+
         CliCommand command;
         try {
             command = CliParser.parse(args);
@@ -31,6 +39,10 @@ public final class Main {
             case CliCommand.ClearCache clear -> clearCache(clear.cacheDir());
             case CliCommand.Serve serve -> serve(serve.config());
         }
+    }
+
+    private static PrintStream utf8(FileDescriptor descriptor) {
+        return new PrintStream(new FileOutputStream(descriptor), true, StandardCharsets.UTF_8);
     }
 
     private static void clearCache(Path cacheDir) {
@@ -70,5 +82,6 @@ public final class Main {
         System.out.println("Proxy em http://localhost:" + server.port() + " com origem " + config.origin());
         System.out.println("Cache em " + config.cacheDir().toAbsolutePath() + ", TTL de "
                 + config.ttl().toSeconds() + " s. Ctrl+C encerra e mostra o resumo.");
+        System.out.println("Métricas em http://localhost:" + server.port() + "/__proxy/metrics");
     }
 }

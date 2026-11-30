@@ -30,6 +30,7 @@ import java.util.concurrent.Executors;
 /** Servidor HTTP local que responde do cache ou busca na origem. */
 public final class ProxyServer implements AutoCloseable {
 
+    private static final String METRICS_PATH = "/__proxy/metrics";
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
 
@@ -92,6 +93,11 @@ public final class ProxyServer implements AutoCloseable {
     private void respond(HttpExchange exchange) throws IOException {
         long start = System.nanoTime();
         String method = exchange.getRequestMethod();
+        // Caminho do próprio proxy: nunca vai para a origem nem entra nas métricas.
+        if (METRICS_PATH.equals(exchange.getRequestURI().getPath())) {
+            sendMetrics(exchange);
+            return;
+        }
         URI target;
         try {
             target = targetFor(exchange.getRequestURI());
@@ -258,6 +264,35 @@ public final class ProxyServer implements AutoCloseable {
         response.headers().forEach((name, values) ->
                 values.forEach(value -> exchange.getResponseHeaders().add(name, value)));
         exchange.getResponseHeaders().set("X-Cache", outcome);
+    }
+
+    private void sendMetrics(HttpExchange exchange) throws IOException {
+        if (!exchange.getRequestMethod().equals("GET")) {
+            exchange.getResponseHeaders().set("Allow", "GET");
+            sendError(exchange, 405, "Use GET para ler as métricas.");
+            return;
+        }
+        DiskCache.Usage usage;
+        try {
+            usage = cache.usage();
+        } catch (IOException e) {
+            log.println("Não foi possível medir o cache: " + e.getClass().getSimpleName());
+            sendError(exchange, 500, "Não foi possível medir o cache.");
+            return;
+        }
+        CacheMetrics.Snapshot totals = metrics.snapshot();
+        // Locale.ROOT garante o ponto decimal que o JSON exige.
+        String json = String.format(Locale.ROOT,
+                "{\"hits\":%d,\"misses\":%d,\"revalidated\":%d,\"bypasses\":%d,"
+                        + "\"hitRate\":%.4f,\"avgLatencyMs\":%.3f,"
+                        + "\"cachedEntries\":%d,\"cacheSizeBytes\":%d}\n",
+                totals.hits(), totals.misses(), totals.revalidated(), totals.bypasses(),
+                totals.hitRate(), totals.averageLatencyMillis(), usage.entries(), usage.bytes());
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(200, body.length);
+        exchange.getResponseBody().write(body);
     }
 
     /** Troca as condições do cliente pelas da resposta guardada: o 304 precisa se referir a ela. */
