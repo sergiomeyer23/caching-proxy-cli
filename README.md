@@ -4,6 +4,10 @@
 
 Um proxy HTTP de linha de comando, escrito em Java, que guarda em disco as respostas de uma API. Você aponta o proxy para a API e faz as chamadas para ele. Quando uma resposta já está guardada e no prazo, ela volta sem passar pela origem.
 
+Projeto do desafio [Caching Server](https://roadmap.sh/projects/caching-server), do roadmap.sh.
+
+URL do projeto: https://roadmap.sh/projects/caching-server
+
 O cabeçalho `X-Cache` mostra de onde a resposta veio:
 
 | Valor | Significado |
